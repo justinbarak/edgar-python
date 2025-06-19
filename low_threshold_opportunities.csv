@@ -1,0 +1,2 @@
+ticker,company,date,accession,matches,match_count,specific_terms,url,specific_terms_str
+N/A,SUPERIOR ENERGY SERVICES INC,N/A,0001193125-25-016650,['cash in lieu'],1,"{'share_threshold': ['13,277,161', '750', '750'], 'cash_out_threshold': ['750']}",https://www.sec.gov/Archives/edgar/data/886835/0001193125-25-016650-index.html,"{'share_threshold': ['13,277,161', '750', '750'], 'cash_out_threshold': ['750']}"
