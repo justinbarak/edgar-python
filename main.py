@@ -1,12 +1,11 @@
 """
 SC 13E3 Small Shareholder Opportunity Scanner
 ==============================================
-Finds going-private transactions (SC 13E3 filings) where small/odd-lot holders
-receive preferential treatment — typically: cash out at full offer price, no proration.
+Finds going-private transactions where small holders get cashed out at a premium.
 
-Strategy:
-  Buy shares BELOW the stated threshold BEFORE the expiration date.
-  Your position gets cashed out at the offer price without proration.
+Two mechanisms:
+  1. TENDER OFFER (odd-lot):  Buy < threshold shares → tendered at full offer price, no proration.
+  2. REVERSE SPLIT:           Buy < split ratio shares → fractional share cashed out at fair value.
 
 Usage:
   uv run python main.py                  # scan last 2 quarters
@@ -20,12 +19,14 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Literal, Optional, Tuple
 
 import edgar
 import pandas as pd
 
 edgar.set_identity("Acorn Concepts Inc. justin@conceptualacorn.com")
+
+Mechanism = Literal["tender_offer", "reverse_split", "both", "unknown"]
 
 
 # ---------------------------------------------------------------------------
@@ -43,9 +44,11 @@ class Opportunity:
     url: str
     form: str
 
+    mechanism: Mechanism = "unknown"
     offer_price: Optional[float] = None
-    share_threshold: Optional[int] = None
-    expiration_date: Optional[str] = None
+    split_ratio: Optional[int] = None       # X in "1-for-X"
+    share_threshold: Optional[int] = None   # explicit tender offer threshold, or derived from split_ratio
+    expiration_date: Optional[str] = None   # tender expiry or reverse split effective/record date
 
     score: int = 0
     score_reasons: List[str] = field(default_factory=list)
@@ -59,6 +62,15 @@ class Opportunity:
             return "⚡ MED"
         return "➖ LOW"
 
+    @property
+    def action_threshold(self) -> Optional[int]:
+        """The number of shares to hold to qualify for cash-out."""
+        if self.share_threshold:
+            return self.share_threshold
+        if self.split_ratio:
+            return self.split_ratio - 1
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Keyword / pattern definitions
@@ -66,7 +78,7 @@ class Opportunity:
 
 # (regex, label, score_weight)
 ODD_LOT_PATTERNS: List[Tuple[str, str, int]] = [
-    # Strong signals — these patterns specifically describe no-proration for small holders
+    # Strong — specific no-proration language for small holders
     (r"\bodd[- ]lot\b", "odd-lot", 4),
     (r"no\s+proration\s+for\s+(?:small|odd|minority)", "no-proration-small", 4),
     (r"not\s+subject\s+to\s+(?:any\s+)?proration", "not-subject-proration", 4),
@@ -74,15 +86,14 @@ ODD_LOT_PATTERNS: List[Tuple[str, str, int]] = [
     (r"exempt(?:ed)?\s+from\s+proration", "exempt-proration", 3),
     (
         r"(?:holders?|shareholders?)\s+(?:of|owning|holding|with)\s+(?:fewer|less)\s+than\s+"
-        r"(\d{1,5})\s+(?:shares?|ADSs?)[^.]{0,120}not\s+(?:be\s+)?(?:subject\s+to\s+)?prorat",
+        r"\d{1,5}\s+(?:shares?|ADSs?)[^.]{0,120}not\s+(?:be\s+)?(?:subject\s+to\s+)?prorat",
         "fewer-than-N-no-proration",
         5,
     ),
     (r"preferential\s+treatment\s+(?:for|to)\s+(?:small|odd|minority)", "preferential-treatment", 3),
     (r"small\s+shareholder\s+(?:program|facility|offer|election)", "small-shareholder-program", 3),
     (r"priority\s+(?:for|to)\s+(?:small|odd|minority)\s+(?:shareholder|holder)", "priority-small", 3),
-
-    # Moderate signals
+    # Moderate
     (r"minimum\s+tender\s+condition", "minimum-tender", 2),
     (r"de\s+minimis\s+(?:exception|exclusion|treatment)", "de-minimis-exception", 2),
     (r"cash\s+in\s+lieu\s+of\s+fractional", "cash-in-lieu-fractional", 1),
@@ -92,19 +103,36 @@ ODD_LOT_PATTERNS: List[Tuple[str, str, int]] = [
     (r"short[- ]form\s+merger", "short-form-merger", 1),
 ]
 
-NEGATIVE_PATTERNS: List[str] = [
-    r"\botcqb\b",
-    r"\botcqx\b",
-    r"\botc\s+pink\b",
-    r"\bpink\s+sheet",
-    r"\bbulletin\s+board\b",
-    r"\botcbb\b",
+REVERSE_SPLIT_PATTERNS: List[Tuple[str, str, int]] = [
+    (r"\breverse\s+stock\s+split\b", "reverse-split", 3),
+    (r"\breverse\s+split\b", "reverse-split", 3),
+    (r"1[- ]for[- ]\d{2,4}", "split-ratio", 2),        # only multi-digit ratios matter
+    (r"\d{2,4}[- ]for[- ]1\b", "split-ratio-fwd", 2),
+    (r"cash\s+(?:out|payment)\s+(?:for|of)\s+fractional", "cash-fractional-split", 2),
+    (r"fractional\s+shares?\s+(?:will\s+be|shall\s+be)\s+(?:cashed?\s+out|paid)", "fractional-cashed-out", 3),
+    (r"going\s+(?:dark|private)\s+transaction", "going-dark", 2),
+    (r"deregistr(?:ation|ing|ate)", "deregistration", 1),
+    (r"reduce\s+(?:the\s+number\s+of\s+)?(?:record\s+)?(?:holders?|shareholders?)\s+(?:of\s+record\s+)?(?:below|to\s+fewer\s+than)\s+300", "reduce-below-300", 3),
+]
+
+# Hard negative — truly untradeable or irrelevant
+HARD_NEGATIVE_PATTERNS: List[str] = [
     r"\bgrey\s+market\b",
     r"\bexpert\s+market\b",
     r"\bshell\s+company\b",
     r"\bblank\s+check\s+company\b",
     r"\bspac\b",
     r"\bspecial\s+purpose\s+acquisition\b",
+]
+
+# Soft negative — still tradeable, but dock the score
+SOFT_NEGATIVE_PATTERNS: List[Tuple[str, str, int]] = [
+    (r"\botcqb\b", "otcqb", -1),
+    (r"\botcqx\b", "otcqx", -1),
+    (r"\botc\s+pink\b", "otc-pink", -2),
+    (r"\bpink\s+sheet", "pink-sheets", -2),
+    (r"\bbulletin\s+board\b", "otcbb", -2),
+    (r"\botcbb\b", "otcbb", -2),
 ]
 
 US_EXCHANGE_PATTERNS: List[Tuple[str, str]] = [
@@ -117,18 +145,14 @@ US_EXCHANGE_PATTERNS: List[Tuple[str, str]] = [
 
 FOREIGN_EXCHANGE_PATTERNS: List[str] = [
     r"\bhong\s+kong\s+stock\s+exchange\b",
-    r"\bhkex\b",
-    r"\bhkse\b",
+    r"\bhkex\b", r"\bhkse\b",
     r"\bshanghai\s+stock\s+exchange\b",
     r"\bshenzhen\s+stock\s+exchange\b",
     r"\btokyo\s+stock\s+exchange\b",
     r"\blondon\s+stock\s+exchange\b",
     r"\beuro(?:next|nm)\b",
-    r"\bbmv\b",
-    r"\bb3\s+stock\b",
-    r"\bbovespa\b",
-    r"\basx\b",
-    r"\btsx\b",
+    r"\bb3\s+stock\b", r"\bbovespa\b",
+    r"\basx\b", r"\btsx\b",
 ]
 
 
@@ -149,19 +173,13 @@ def get_recent_quarters(quarters_lookback: int = 2) -> List[Tuple[int, int]]:
 
 
 def fetch_sc13e3_filings(quarters_lookback: int = 2) -> List[Any]:
-    """Return unique SC 13E3 filings (deduplicated by accession number)."""
     all_filings: List[Any] = []
     seen: set = set()
-
     for year, quarter in get_recent_quarters(quarters_lookback):
         print(f"  Fetching SC 13E3 for {year} Q{quarter}...")
         try:
             filings = edgar.get_filings(
-                year=year,
-                quarter=quarter,
-                form="SC 13E3",
-                amendments=True,
-                index="form",
+                year=year, quarter=quarter, form="SC 13E3", amendments=True, index="form"
             )
             if filings:
                 added = 0
@@ -174,7 +192,6 @@ def fetch_sc13e3_filings(quarters_lookback: int = 2) -> List[Any]:
                 print(f"    → {added} new unique filings")
         except Exception as e:
             print(f"    Error: {e}")
-
     return all_filings
 
 
@@ -183,16 +200,13 @@ def fetch_sc13e3_filings(quarters_lookback: int = 2) -> List[Any]:
 # ---------------------------------------------------------------------------
 
 def get_filing_text(filing: Any, max_attachments: int = 5) -> str:
-    """Concatenate main filing text and up to N attachments."""
     parts: List[str] = []
-
     try:
         main = filing.text()
         if main:
             parts.append(main)
     except Exception as e:
         print(f"    Warning (main text): {e}")
-
     try:
         for i, att in enumerate(filing.attachments or []):
             if i >= max_attachments:
@@ -205,7 +219,6 @@ def get_filing_text(filing: Any, max_attachments: int = 5) -> str:
                 pass
     except Exception:
         pass
-
     return "\n\n".join(parts)
 
 
@@ -214,44 +227,61 @@ def get_filing_text(filing: Any, max_attachments: int = 5) -> str:
 # ---------------------------------------------------------------------------
 
 def extract_offer_price(text: str) -> Optional[float]:
-    """
-    Extract the per-share offer price.
-    Uses frequency voting: the price that appears most often in canonical
-    price-per-share contexts wins.
-    """
+    """Extract per-share offer price using frequency voting."""
     patterns = [
         r"\$(\d{1,6}(?:\.\d{1,4})?)\s+per\s+(?:share|ADS|ordinary\s+share)",
         r"(?:offer|purchase|tender|merger|transaction)\s+(?:consideration|price)\s+of\s+\$(\d{1,6}(?:\.\d{1,4})?)",
         r"cash\s+consideration\s+of\s+\$(\d{1,6}(?:\.\d{1,4})?)\s+per\s+(?:share|ADS)",
         r"(?:receive|paid|payment\s+of)\s+\$(\d{1,6}(?:\.\d{1,4})?)\s+per\s+(?:share|ADS)",
     ]
-
     candidates: List[float] = []
     for pattern in patterns:
         for m in re.finditer(pattern, text, re.IGNORECASE):
             try:
                 val = float(m.group(1))
-                # Sanity: a real per-share price
                 if 0.10 <= val <= 100_000:
                     candidates.append(round(val, 4))
             except ValueError:
                 pass
-
     if not candidates:
         return None
-
-    # Most-common wins; break ties by taking the largest (conservatively)
     freq = Counter(candidates)
     top_count = freq.most_common(1)[0][1]
     top_prices = [p for p, c in freq.items() if c == top_count]
     return max(top_prices)
 
 
+def extract_split_ratio(text: str) -> Optional[int]:
+    """
+    Extract the reverse split ratio (X in '1-for-X').
+    Only returns ratios >= 10 — small ratios are forward splits or noise.
+    Returns the most-common large ratio found.
+    """
+    patterns = [
+        r"1[- ]for[- ](\d{2,4})",
+        r"(\d{2,4})[- ]for[- ]1\b",
+        r"one\s+\(\s*1\s*\)\s+share\s+for\s+every\s+(\d{2,4})",
+        r"one\s+share\s+for\s+every\s+(\d{2,4})\s+shares?",
+    ]
+    candidates: List[int] = []
+    for pattern in patterns:
+        for m in re.finditer(pattern, text, re.IGNORECASE):
+            try:
+                val = int(m.group(1))
+                if 10 <= val <= 10_000:
+                    candidates.append(val)
+            except ValueError:
+                pass
+    if not candidates:
+        return None
+    freq = Counter(candidates)
+    return freq.most_common(1)[0][0]
+
+
 def extract_share_threshold(text: str) -> Optional[int]:
     """
-    Extract the odd-lot / small-shareholder share threshold.
-    Only returns numbers in 1–10,000 (actionable range).
-    Requires the number to appear in a context that implies a holding limit.
+    Extract explicit odd-lot / tender offer share threshold (1–10,000).
+    Does NOT use the split ratio — that's handled separately.
     """
     patterns = [
         r"(?:fewer|less)\s+than\s+(\d{1,4}(?:,\d{3})?)\s+(?:shares?|ADSs?)",
@@ -263,7 +293,6 @@ def extract_share_threshold(text: str) -> Optional[int]:
         r"holding\s+(?:fewer|less)\s+than\s+(\d{1,4}(?:,\d{3})?)\s+(?:shares?|ADSs?)",
         r"own(?:ing|s)?\s+(?:fewer|less)\s+than\s+(\d{1,4}(?:,\d{3})?)\s+(?:shares?|ADSs?)",
     ]
-
     candidates: List[int] = []
     for pattern in patterns:
         for m in re.finditer(pattern, text, re.IGNORECASE):
@@ -273,39 +302,87 @@ def extract_share_threshold(text: str) -> Optional[int]:
                     candidates.append(val)
             except ValueError:
                 pass
-
     return min(candidates) if candidates else None
 
 
-def extract_expiration_date(text: str) -> Optional[str]:
-    """Extract the most likely tender offer expiration date."""
-    patterns = [
-        r"offer\s+(?:will\s+)?expir\w+\s+(?:at\s+[\d:]+\s*[ap]\.?m\.?\s+[A-Z]{2,4}\s+)?(?:on\s+)?(\w+\s+\d{1,2},?\s+\d{4})",
-        r"expir(?:es?|ation)\s+(?:date\s+(?:is|of)\s+)?(\w+\s+\d{1,2},?\s+\d{4})",
-        r"expir(?:es?|ation)\s+(?:at\s+[\d:]+\s*[ap]\.?m\.?\s+)?(?:on\s+)?(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4})",
-        r"(?:initial\s+)?expiration\s+time[^.]{0,60}?(\w+\s+\d{1,2},?\s+\d{4})",
+def extract_key_date(text: str) -> Optional[str]:
+    """
+    Extract the most actionable date — tender expiry, reverse split effective/record date.
+
+    Strategy: find keywords, then search for a date pattern within 300 chars after
+    each hit. This is robust to newlines, whitespace, and legal boilerplate between
+    the keyword and the date.
+
+    Supported date formats:
+      - January 26, 2026
+      - Monday, January 26,2026  (no space before year)
+      - 01/26/2026
+    """
+    month_names = (
+        r"(?:January|February|March|April|May|June|"
+        r"July|August|September|October|November|December)"
+    )
+    day_names = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+    # Date capture patterns (tried in order; first match in window wins)
+    date_patterns = [
+        rf"(?:{day_names},?\s+)?({month_names}\s+\d{{1,2}},?\s*\d{{4}})",
+        r"(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4})",
     ]
-    for pattern in patterns:
-        m = re.search(pattern, text, re.IGNORECASE)
-        if m:
-            return m.group(1).strip()
+
+    # Anchor keywords in priority order
+    anchor_keywords = [
+        # Tender offer expiry — highest priority
+        r"offer\s+(?:will\s+)?expir",
+        r"expiration\s+(?:date|time)",
+        r"expir(?:es?|ed)\s+(?:at|on)",
+        # Reverse split effective / record
+        r"effective\s+(?:date|time)",
+        r"record\s+date",
+        r"payment\s+date",
+    ]
+
+    for anchor in anchor_keywords:
+        for m in re.finditer(anchor, text, re.IGNORECASE):
+            window = text[m.start() : m.start() + 300]
+            for dpat in date_patterns:
+                dm = re.search(dpat, window, re.IGNORECASE)
+                if dm:
+                    raw = dm.group(1).strip()
+                    # Normalize: collapse whitespace and ensure "Month D, YYYY"
+                    raw = re.sub(r"\s+", " ", raw)
+                    raw = re.sub(r",(\d{4})", r", \1", raw)  # fix "26,2026" → "26, 2026"
+                    return raw
     return None
 
 
-def detect_exchange(text: str) -> Tuple[str, bool]:
-    """Returns (exchange_label, is_us_listed)."""
+def detect_exchange(text: str) -> Tuple[str, bool, bool]:
+    """Returns (exchange_label, is_us_listed, is_otc)."""
     text_lower = text.lower()
-
-    # Foreign check first — if it mentions a foreign exchange prominently, skip
     for pat in FOREIGN_EXCHANGE_PATTERNS:
         if re.search(pat, text_lower):
-            return "FOREIGN", False
-
+            return "FOREIGN", False, False
     for pat, label in US_EXCHANGE_PATTERNS:
         if re.search(pat, text_lower):
-            return label, True
+            return label, True, False
+    # Check OTC
+    for pat, label, _ in SOFT_NEGATIVE_PATTERNS:
+        if re.search(pat, text_lower):
+            return label.upper(), False, True
+    return "UNKNOWN", False, False
 
-    return "UNKNOWN", False
+
+def detect_mechanism(text: str, split_ratio: Optional[int], tender_threshold: Optional[int]) -> Mechanism:
+    text_lower = text.lower()
+    has_reverse_split = bool(re.search(r"\breverse\s+(?:stock\s+)?split\b", text_lower))
+    has_tender = bool(re.search(r"\btender\s+offer\b", text_lower))
+
+    if has_reverse_split and has_tender:
+        return "both"
+    if has_reverse_split or split_ratio:
+        return "reverse_split"
+    if has_tender or tender_threshold:
+        return "tender_offer"
+    return "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -314,51 +391,71 @@ def detect_exchange(text: str) -> Tuple[str, bool]:
 
 def score_opportunity(
     text: str,
-    threshold: Optional[int],
+    split_ratio: Optional[int],
+    tender_threshold: Optional[int],
     price: Optional[float],
     expiry: Optional[str],
     is_us: bool,
-    matched_keywords: List[str],
+    is_otc: bool,
+    mechanism: Mechanism,
 ) -> Tuple[int, List[str]]:
     score = 0
     reasons: List[str] = []
+    scored_labels: set = set()  # prevent double-counting same label
     text_lower = text.lower()
 
-    # Keyword scoring
+    # Odd-lot / tender keywords
     for pattern, label, weight in ODD_LOT_PATTERNS:
-        if re.search(pattern, text_lower):
+        if label not in scored_labels and re.search(pattern, text_lower):
             score += weight
             reasons.append(f"+{weight} {label}")
+            scored_labels.add(label)
 
-    # US listing bonus
+    # Reverse split keywords
+    for pattern, label, weight in REVERSE_SPLIT_PATTERNS:
+        if label not in scored_labels and re.search(pattern, text_lower):
+            score += weight
+            reasons.append(f"+{weight} {label}")
+            scored_labels.add(label)
+
+    # Exchange bonuses
     if is_us:
         score += 2
         reasons.append("+2 us-listed")
+    elif is_otc:
+        score += 0
+        reasons.append("+0 otc (tradeable)")
 
-    # Share threshold bonus
-    if threshold is not None:
-        if threshold <= 99:
-            score += 4
-            reasons.append(f"+4 threshold≤99 ({threshold:,}sh)")
-        elif threshold <= 300:
-            score += 3
-            reasons.append(f"+3 threshold≤300 ({threshold:,}sh)")
-        elif threshold <= 1_000:
-            score += 2
-            reasons.append(f"+2 threshold≤1000 ({threshold:,}sh)")
+    # Soft negative penalty
+    for pat, label, penalty in SOFT_NEGATIVE_PATTERNS:
+        if re.search(pat, text_lower):
+            score += penalty  # negative value
+            reasons.append(f"{penalty} {label}")
+
+    # Threshold bonuses — prefer explicit tender threshold over derived split ratio
+    effective_threshold = tender_threshold or (split_ratio - 1 if split_ratio else None)
+    if effective_threshold is not None:
+        if effective_threshold <= 99:
+            score += 4; reasons.append(f"+4 threshold≤99 ({effective_threshold:,}sh)")
+        elif effective_threshold <= 300:
+            score += 3; reasons.append(f"+3 threshold≤300 ({effective_threshold:,}sh)")
+        elif effective_threshold <= 999:
+            score += 2; reasons.append(f"+2 threshold<1000 ({effective_threshold:,}sh)")
         else:
-            score += 1
-            reasons.append(f"+1 threshold≤10000 ({threshold:,}sh)")
+            score += 1; reasons.append(f"+1 threshold≤10000 ({effective_threshold:,}sh)")
 
-    # Price bonus
+    # Large split ratio bonus (cheap position to set up)
+    if split_ratio and split_ratio >= 100:
+        score += 1
+        reasons.append(f"+1 large-ratio ({split_ratio}:1)")
+
     if price is not None:
         score += 2
         reasons.append(f"+2 price=${price:.2f}")
 
-    # Expiry bonus
     if expiry:
         score += 1
-        reasons.append(f"+1 expiry='{expiry}'")
+        reasons.append(f"+1 date='{expiry}'")
 
     return score, reasons
 
@@ -398,15 +495,15 @@ def analyze_filing(filing: Any) -> Optional[Opportunity]:
 
     text_lower = text.lower()
 
-    # Negative filter
-    for neg in NEGATIVE_PATTERNS:
+    # Hard negative filter
+    for neg in HARD_NEGATIVE_PATTERNS:
         if re.search(neg, text_lower):
-            print(f"    → Filtered (negative: {neg})")
+            print(f"    → Filtered (hard negative: {neg})")
             return None
 
-    # Require at least one positive signal
+    # Check positive signals — need at least one odd-lot OR reverse-split keyword
     matched_keywords: List[str] = []
-    for pattern, label, _ in ODD_LOT_PATTERNS:
+    for pattern, label, _ in ODD_LOT_PATTERNS + REVERSE_SPLIT_PATTERNS:
         if re.search(pattern, text_lower):
             matched_keywords.append(label)
 
@@ -416,20 +513,26 @@ def analyze_filing(filing: Any) -> Optional[Opportunity]:
 
     # Extract deal terms
     offer_price = extract_offer_price(text)
-    share_threshold = extract_share_threshold(text)
-    expiration_date = extract_expiration_date(text)
-    exchange, is_us = detect_exchange(text)
+    split_ratio = extract_split_ratio(text)
+    tender_threshold = extract_share_threshold(text)
+    key_date = extract_key_date(text)
+    exchange, is_us, is_otc = detect_exchange(text)
+    mechanism = detect_mechanism(text, split_ratio, tender_threshold)
     ticker = get_ticker(filing)
 
-    # Score
     score, score_reasons = score_opportunity(
-        text, share_threshold, offer_price, expiration_date, is_us, matched_keywords
+        text, split_ratio, tender_threshold, offer_price, key_date, is_us, is_otc, mechanism
     )
 
+    # Derived threshold for display
+    effective_threshold = tender_threshold or (split_ratio - 1 if split_ratio else None)
+
     print(
-        f"    → score={score} | price={f'${offer_price:.2f}' if offer_price else '?'} | "
-        f"threshold={f'{share_threshold:,}sh' if share_threshold else '?'} | "
-        f"exchange={exchange} | expiry={expiration_date or '?'}"
+        f"    → [{mechanism}] score={score} | "
+        f"price={f'${offer_price:.2f}' if offer_price else '?'} | "
+        f"threshold={f'{effective_threshold:,}sh' if effective_threshold else '?'} | "
+        f"ratio={'1:' + str(split_ratio) if split_ratio else '—'} | "
+        f"exchange={exchange} | date={key_date or '?'}"
     )
 
     return Opportunity(
@@ -441,12 +544,14 @@ def analyze_filing(filing: Any) -> Optional[Opportunity]:
         accession=acc,
         url=url,
         form=form,
+        mechanism=mechanism,
         offer_price=offer_price,
-        share_threshold=share_threshold,
-        expiration_date=expiration_date,
+        split_ratio=split_ratio,
+        share_threshold=tender_threshold,
+        expiration_date=key_date,
         score=score,
         score_reasons=score_reasons,
-        matched_keywords=matched_keywords,
+        matched_keywords=list(dict.fromkeys(matched_keywords)),  # dedup, preserve order
     )
 
 
@@ -475,6 +580,12 @@ def find_opportunities(quarters_lookback: int = 2) -> List[Opportunity]:
 # ---------------------------------------------------------------------------
 
 SEPARATOR = "─" * 70
+MECH_ICON = {
+    "tender_offer": "📋",
+    "reverse_split": "🔀",
+    "both": "📋🔀",
+    "unknown": "❓",
+}
 
 
 def print_summary(opportunities: List[Opportunity]) -> None:
@@ -492,24 +603,43 @@ def print_summary(opportunities: List[Opportunity]) -> None:
     print(SEPARATOR)
 
     for opp in opportunities:
-        print(f"\n{opp.tier}  {opp.company}  ({opp.ticker})")
+        icon = MECH_ICON.get(opp.mechanism, "❓")
+        threshold = opp.action_threshold
+        print(f"\n{opp.tier}  {icon}  {opp.company}  ({opp.ticker})")
+        print(f"  Mechanism : {opp.mechanism.replace('_', ' ').title()}")
         print(f"  Exchange  : {opp.exchange}")
         print(f"  Filed     : {opp.filing_date}  [{opp.form}]")
         print(f"  Price     : {'${:.2f} per share'.format(opp.offer_price) if opp.offer_price else '—'}")
-        print(f"  Threshold : {'{:,} shares or fewer'.format(opp.share_threshold) if opp.share_threshold else '—'}")
-        print(f"  Expires   : {opp.expiration_date or '—'}")
+        if opp.split_ratio:
+            print(f"  Split     : 1-for-{opp.split_ratio:,}  →  hold ≤{opp.split_ratio - 1:,} shares")
+        if opp.share_threshold:
+            print(f"  Threshold : {opp.share_threshold:,} shares or fewer (tender offer odd-lot)")
+        if not opp.split_ratio and not opp.share_threshold:
+            print(f"  Threshold : — (not extracted)")
+        print(f"  Key Date  : {opp.expiration_date or '—'}")
         print(f"  Score     : {opp.score}  ({', '.join(opp.score_reasons)})")
         print(f"  URL       : {opp.url}")
 
     print(f"\n{SEPARATOR}")
 
     if high:
-        print("\n🎯 ACTION LIST (score ≥ 8):")
+        # Deduplicate by CIK — show only the highest-scoring filing per company
+        best_by_cik: dict = {}
         for o in high:
+            key = o.cik or o.company
+            if key not in best_by_cik or o.score > best_by_cik[key].score:
+                best_by_cik[key] = o
+        deduped = sorted(best_by_cik.values(), key=lambda o: o.score, reverse=True)
+
+        print(f"\n🎯 ACTION LIST ({len(deduped)} unique compan{'y' if len(deduped) == 1 else 'ies'}, score ≥ 8):")
+        for o in deduped:
+            icon = MECH_ICON.get(o.mechanism, "❓")
             price_str = f"${o.offer_price:.2f}" if o.offer_price else "price=?"
-            thresh_str = f"≤{o.share_threshold:,} sh" if o.share_threshold else "threshold=?"
-            expiry_str = o.expiration_date or "expiry=?"
-            print(f"   • {o.company} ({o.ticker}) | {price_str} | {thresh_str} | {expiry_str}")
+            thresh = o.action_threshold
+            thresh_str = f"≤{thresh:,} sh" if thresh else "threshold=?"
+            date_str = o.expiration_date or "date=?"
+            split_str = f" [1:{o.split_ratio}]" if o.split_ratio else ""
+            print(f"   {icon} {o.company} ({o.ticker}) | {price_str} | {thresh_str}{split_str} | {date_str}")
 
 
 def save_results(opportunities: List[Opportunity], filename: str = "opportunities.csv") -> None:
@@ -517,13 +647,16 @@ def save_results(opportunities: List[Opportunity], filename: str = "opportunitie
         {
             "tier": o.tier,
             "score": o.score,
+            "mechanism": o.mechanism,
             "company": o.company,
             "ticker": o.ticker,
             "exchange": o.exchange,
             "filing_date": o.filing_date,
             "form": o.form,
             "offer_price": o.offer_price,
+            "split_ratio": o.split_ratio,
             "share_threshold": o.share_threshold,
+            "action_threshold": o.action_threshold,
             "expiration_date": o.expiration_date,
             "accession": o.accession,
             "url": o.url,
@@ -554,13 +687,8 @@ def cmd_stats() -> None:
 
 
 def cmd_analyze(accession: str) -> None:
-    """
-    Analyze a specific filing by accession number.
-    Format: 0001234567-25-000001 or 0001234567250000001
-    """
     print(f"🔍 Analyzing specific filing: {accession}\n")
     try:
-        # edgartools uses Filing(accession_no=...) — no get_filing() function
         filing = edgar.Filing(accession_no=accession)
         opp = analyze_filing(filing)
         if opp:
