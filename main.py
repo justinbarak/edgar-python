@@ -123,6 +123,33 @@ NEGATIVE_KEYWORDS: List[str] = [
     'special purpose acquisition'
 ]
 
+# Must have at least one of these to confirm an active tender offer is present.
+# Straight mergers also use terms like "cash in lieu" and "fractional shares" for
+# equity award conversions, so without a tender offer signal those matches are
+# boilerplate and not actionable for odd-lot / small-shareholder strategies.
+TENDER_OFFER_SIGNALS: List[str] = [
+    'offer to purchase',
+    'tender offer',
+    r'commencement.*offer',
+    r'expiration.*offer',
+    'proration',
+    r'odd.?lot',
+    'withdrawal rights',
+    'oversubscription',
+    'over-subscription',
+    'minimum tender',
+]
+
+# Presence of these signals (without any TENDER_OFFER_SIGNALS) indicates a straight
+# merger where all shareholders receive the merger consideration automatically.
+# No proration risk exists, so there is no structural advantage for small holders.
+STRAIGHT_MERGER_SIGNALS: List[str] = [
+    r'agreement and plan of merger',
+    r'effective time of the merger',
+    r'merger sub',
+    r'surviving corporation',
+]
+
 def extract_comprehensive_terms(filing_text: str) -> Dict[str, Any]:
     """Extract comprehensive terms including pricing and dates."""
     
@@ -214,6 +241,27 @@ def get_all_filing_content(filing: edgar.Filing) -> str:
     
     return full_content
 
+def detect_filing_structure(content: str) -> str:
+    """
+    Classify the filing as 'tender_offer', 'straight_merger', or 'unknown'.
+
+    SC 13E-3 filings cover all going-private transactions. Only tender offers
+    (with proration mechanics) are relevant for odd-lot / small-shareholder plays.
+    Straight mergers deliver consideration automatically to all holders, so keywords
+    like 'fractional shares' and 'cash in lieu' appear as boilerplate (e.g., for
+    equity award treatment) rather than as actionable small-holder programs.
+    """
+    content_lower = content.lower()
+    has_tender = any(re.search(kw, content_lower) for kw in TENDER_OFFER_SIGNALS)
+    has_merger = any(re.search(kw, content_lower) for kw in STRAIGHT_MERGER_SIGNALS)
+
+    if has_tender:
+        return 'tender_offer'
+    if has_merger:
+        return 'straight_merger'
+    return 'unknown'
+
+
 def check_negative_filters(filing: edgar.Filing, content: str) -> Tuple[bool, List[str]]:
     """Check if filing should be filtered out based on negative criteria."""
     reasons_to_exclude = []
@@ -232,7 +280,14 @@ def check_negative_filters(filing: edgar.Filing, content: str) -> Tuple[bool, Li
     # Additional checks for OTC/non-exchange listings
     if any(otc_indicator in company for otc_indicator in ['otc', 'pink', 'bulletin']):
         reasons_to_exclude.append("Company name suggests OTC listing")
-    
+
+    # Exclude straight mergers: all shareholders receive merger consideration
+    # automatically, so positive keyword matches (fractional shares, cash in lieu,
+    # de minimis) are equity-award boilerplate, not odd-lot program language.
+    structure = detect_filing_structure(content)
+    if structure == 'straight_merger':
+        reasons_to_exclude.append("Straight merger (no tender offer): merger consideration paid automatically to all holders; no proration risk or small-holder advantage")
+
     should_exclude = len(reasons_to_exclude) > 0
     return should_exclude, reasons_to_exclude
 
@@ -273,11 +328,14 @@ def analyze_comprehensive_filing(filing: edgar.Filing) -> Optional[Dict[str, Any
         else:
             filing_date_str = 'N/A'
         
+        structure = detect_filing_structure(full_content)
+
         return {
             'ticker': getattr(filing, 'ticker', 'N/A'),
             'company': getattr(filing, 'company', 'N/A'),
             'filing_date': filing_date_str,
             'accession': accession,
+            'structure': structure,
             'positive_matches': positive_matches,
             'match_count': len(positive_matches),
             'share_thresholds': comprehensive_terms['share_thresholds'],
@@ -347,6 +405,7 @@ def save_comprehensive_results(relevant_filings: List[Dict[str, Any]],
             'ticker': filing['ticker'],
             'filing_date': filing['filing_date'],
             'accession': filing['accession'],
+            'structure': filing.get('structure', 'unknown'),
             'url': filing['url'],
             'match_count': filing['match_count'],
             'positive_matches': ', '.join(filing['positive_matches']),
@@ -394,6 +453,7 @@ def print_detailed_opportunities(relevant_filings: List[Dict[str, Any]]) -> None
     for i, filing in enumerate(sorted_filings, 1):
         print(f"\n[{i}] {filing['company']} ({filing['ticker']})")
         print(f"    📅 Filing Date: {filing['filing_date']}")
+        print(f"    🏗  Structure: {filing.get('structure', 'unknown')}")
         print(f"    🔗 URL: {filing['url']}")
         print(f"    📝 Accession: {filing['accession']}")
         print(f"    ✅ Positive Matches ({filing['match_count']}): {', '.join(filing['positive_matches'])}")
